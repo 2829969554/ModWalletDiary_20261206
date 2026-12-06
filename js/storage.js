@@ -557,6 +557,11 @@
     return { added: added, skipped: skipped };
   }
 
+  // 导入对账单附录还原出的账单：按指纹去重、重新编号，账户可用资金同步联动
+  function importBills(bills) {
+    return mergeBills({ walletdiary: bills || [] }, {}, {}, {});
+  }
+
   /**
    * 合并式导入：和当前数据合并，编号按现有数据往下续
    * @param {string} raw 文件内容（Base64 密文）
@@ -642,6 +647,7 @@
     exportRaw: exportRaw,
     importRaw: importRaw,
     mergeImport: mergeImport,
+    importBills: importBills,
     inspectRaw: inspectRaw,
     verifyRaw: verifyRaw
   };

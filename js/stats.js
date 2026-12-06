@@ -285,7 +285,7 @@
   .empty { text-align: center; color: #777; padding: 8mm 0; }
   /* 只用于量高度的隐藏页 */
   .measure { position: absolute; left: -9999px; top: 0; visibility: hidden; }
-  .toolbar { position: fixed; top: 12px; right: 12px; z-index: 2147483000; display: flex; gap: 8px; }
+  .toolbar { position: fixed; top: 72px; left: 12px; z-index: 2147483000; display: flex; gap: 8px; }
   .toolbar button {
     font-family: inherit; font-size: 13px; padding: 7px 14px; border-radius: 8px;
     border: 1px solid #c9ccd6; background: #fff; cursor: pointer;
@@ -401,6 +401,7 @@
         <div>结余 <span class="en">Balance</span>：<b>¥${money(stat.in - stat.out)}</b></div>
         ${skipped ? `<div>未计入 <span class="en">Excluded</span>：<b>${skipped} 笔</b></div>` : ''}
       </div>`;
+const isPlus = !!(global.plus && global.plus.runtime) || /Html5Plus|StreamApp/i.test(navigator.userAgent);
 
     const shell = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -410,7 +411,7 @@
 <style>${PRINT_CSS}</style>
 </head>
 <body>
-  <div class="toolbar">
+<div class="toolbar">
     <button class="main" onclick="window.print()">打印 / Print</button>
     <button onclick="window.close()">关闭 / Close</button>
   </div>
@@ -418,13 +419,29 @@
 </body>
 </html>`;
 
-    const w = global.open('', '_blank');
-    if (!w) { global.UI.toast('浏览器拦截了新窗口，请允许弹出窗口后重试', 'err'); return; }
-    w.document.open();
-    w.document.write(shell);
-    w.document.close();
+// 安卓 H5+ / 5+App 里 window.open 与 window.print 都不可用：
+    // 改用屏幕外的 iframe 做渲染与测量，渲染完把整页 HTML 写成文件，交给系统浏览器打印 / 另存 PDF
+    let doc;
+    let frame = null;
+    if (isPlus) {
+      frame = document.createElement('iframe');
+      // 不能用 display:none，否则没有布局，下面量出来的高度全是 0
+      frame.style.cssText = 'position:absolute;left:-99999px;top:0;width:794px;height:1123px;border:0';
+      document.body.appendChild(frame);
+      doc = frame.contentDocument || frame.contentWindow.document;
+      doc.open();
+      doc.write(shell);
+      doc.close();
+    } else {
+      const w = global.open('', '_blank');
+      if (!w) { global.UI.toast('浏览器拦截了新窗口，请允许弹出窗口后重试', 'err'); return; }
+      w.document.open();
+      w.document.write(shell);
+      w.document.close();
+      doc = w.document;
+    }
 
-    const doc = w.document;
+
 
     // 逐行量高，按 A4 可用高度切页（首页多一个页头）
     const ghost = doc.createElement('div');
@@ -535,6 +552,47 @@
 
     doc.getElementById('shots').innerHTML = sheets + apxHtml;
     doc.body.removeChild(ghost);
+
+    // ---- 安卓 App：把对账单写成 HTML 文件，交给系统浏览器打开后打印 / 另存为 PDF ----
+    if (isPlus) {
+      const dropFrame = function () {
+        if (frame && frame.parentNode) frame.parentNode.removeChild(frame);
+        frame = null;
+      };
+      const fail = function (msg) {
+        dropFrame();
+        global.UI.toast(msg, 'err');
+      };
+      if (!(global.plus && global.plus.io)) { fail('plus 尚未就绪，请稍后重试'); return; }
+
+      // 浏览器里的标签页自带关闭，去掉「关闭」按钮，只留打印
+      const html = ('<!DOCTYPE html>' + doc.documentElement.outerHTML)
+        .replace(/<button[^>]*window\.close\(\)[^>]*>[\s\S]*?<\/button>/, '');
+      const stamp = String(nowTxt || '').replace(/[^\d]/g, '').slice(0, 12) || String(Date.now());
+      const name = '对账单_' + stamp + '.html';
+
+      global.plus.io.resolveLocalFileSystemURL('_downloads/', function (entry) {
+        entry.getFile(name, { create: true }, function (fe) {
+          fe.createWriter(function (writer) {
+            writer.onwrite = function () {
+              const path = global.plus.io.convertLocalFileSystemURL(fe.fullPath);
+              dropFrame();
+              try {
+                // 弹系统应用选择器：选浏览器打开，页内「打印 / Print」可用
+                global.plus.runtime.openFile(path);
+              } catch (e) {
+                // 部分机型无法直接打开，退回到系统分享，由用户选浏览器或 WPS
+                global.plus.share.sendWithSystem({ type: 'file', content: '', filePaths: [path] });
+              }
+            };
+            writer.onerror = function (e) { fail('写入失败：' + (e && e.message ? e.message : '')); };
+            writer.write(html);
+          }, function (e) { fail('打开文件失败：' + (e && e.message ? e.message : '')); });
+        }, function (e) { fail('创建文件失败：' + (e && e.message ? e.message : '')); });
+      }, function () {
+        fail('下载目录不可写，请检查应用的存储权限');
+      });
+    }
   }
 
   // ---- 账单验签：选一份对账单 PDF → 拆出数据附录 → 与首页逐项比对 → 验 ECDSA 签名 ----
@@ -594,6 +652,7 @@
       ];
     });
     res.rows = rows.length;
+    res.bills = rows;
 
     const money = global.UI.fmtMoney;
     const hn = norm(head);
@@ -657,15 +716,72 @@
     global.UI.modal({ title: '账单验签', body, buttons: false });
   }
 
+  // 附录里每行是 12 个字段的定长数组，这里还原成账本认识的账单对象（供 PDF 对账单导入）
+  function rowsToBills(rows) {
+    return (rows || []).map(function (f) {
+      const wtime = String(f[1] || '');
+      const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(wtime);
+      const money = Number(f[3]) || 0;
+      return {
+        wtime: wtime,
+        wyear: m ? Number(m[1]) : 0,
+        wmon: m ? Number(m[2]) : 0,
+        wday: m ? Number(m[3]) : 0,
+        Wmoney: money.toFixed(2),
+        wamount: money,
+        wtype: Number(f[2]) || 0,
+        wname: Number(f[4]) || 0,
+        wtool: Number(f[5]) || 0,
+        wacct: Number(f[6]) || 0,
+        wqtype: Number(f[7]) || 0,
+        wpayname: String(f[8] || ''),
+        wnote: String(f[9] || ''),
+        wnostat: Number(f[10]) ? 1 : 0,
+        wnoacct: Number(f[11]) ? 1 : 0
+      };
+    });
+  }
+
+  // 安卓：跳到本应用的系统权限页，供用户打开被关掉的「文件和文档」
+  function openAppPermSetting() {
+    try {
+      const android = global.plus.android;
+      const main = android.runtimeMainActivity();
+      const Intent = android.importClass('android.content.Intent');
+      const Settings = android.importClass('android.provider.Settings');
+      const Uri = android.importClass('android.net.Uri');
+      const intent = new Intent();
+      intent.setAction(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+      intent.setData(Uri.parse('package:' + main.getPackageName()));
+      main.startActivity(intent);
+    } catch (e) {
+      global.UI.toast('请到 系统设置 → 应用 → 钱包日记 → 权限 打开文件和文档', 'err');
+    }
+  }
+
+  // 「文件和文档」关闭时系统既不弹框也不报错，只能靠没拿到文件反过来判断
+  function showPermGuide() {
+    global.UI.modal({
+      title: '没能打开文件选择器',
+      body: '<div style="font-size:13px;line-height:1.8">系统没有弹出选择文件的窗口，通常是「<b>文件和文档</b>」权限被关掉了。<br><br>到 <b>系统设置 → 应用 → 钱包日记 → 权限</b> 里打开它，回来再点一次即可。</div>',
+      cancelText: '知道了',
+      okText: '去设置',
+      onOk: function () { openAppPermSetting(); }
+    });
+  }
+
   function verifyBill() {
     const esc = global.UI.esc;
     if (!global.pdfjsLib) { global.UI.toast('缺少 lib/pdf.min.js，无法解析 PDF', 'err'); return; }
+    const isPlus = !!(global.plus && global.plus.runtime) || /Html5Plus|StreamApp/i.test(navigator.userAgent);
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = 'application/pdf,.pdf';
     input.style.display = 'none';
     document.body.appendChild(input);
+    let picked = false;
     input.addEventListener('change', async () => {
+      picked = true;
       const f = input.files && input.files[0];
       if (!f) { input.remove(); return; }
       global.UI.toast('正在解析 ' + f.name + ' …');
@@ -678,6 +794,10 @@
       }
     });
     input.click();
+    // 只在 App 里补这层兜底：9 秒内没拿到任何文件，说明选择器根本没被拉起
+    if (isPlus) {
+      setTimeout(function () { if (!picked) showPermGuide(); }, 9000);
+    }
   }
 
   function render() {
@@ -867,7 +987,12 @@
     });
   }
 
-  global.Stats = { calcRange: calcRange, verifyPdf: verifyPdfFile };
+  global.Stats = {
+    calcRange: calcRange,
+    verifyPdf: verifyPdfFile,
+    rowsToBills: rowsToBills,
+    guideFilePermission: showPermGuide
+  };
   global.Pages = global.Pages || {};
   global.Pages.stats = { render: render };
 })(window);

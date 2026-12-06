@@ -12,7 +12,10 @@
         "launch_path" : "index.html",
         "distribute" : {
             "android" : {
-                "permissions" : []
+                "permissions" : [
+                    "<uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\"/>",
+                    "<uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\"/>"
+                ]
             }
         }
     },
@@ -71,8 +74,6 @@
                 "minSdkVersion" : 21,
                 "abiFilters" : [ "armeabi-v7a", "arm64-v8a", "x86" ],
                 "excludePermissions" : [
-                    "    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" tools:node=\"remove\"/>",
-                    "    <uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\"  tools:node=\"remove\"/>",
                     "    <uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\"       tools:node=\"remove\"/>",
                     "    <uses-permission android:name=\"android.permission.READ_MEDIA_VIDEO\"       tools:node=\"remove\"/>",
                     "    <uses-permission android:name=\"android.permission.READ_MEDIA_VISUAL_USER_SELECTED\" tools:node=\"remove\"/>",

@@ -36,6 +36,12 @@
           </p>
           <input type="file" id="mg-import-file" accept=".json,.txt,.wdb,application/json,text/plain" style="display:none">
           <button id="mg-import" class="btn-ghost btn-block" style="height:44px">选择本机文件导入…</button>
+
+          <input type="file" id="mg-pdf-file" accept=".pdf,application/pdf" style="display:none">
+          <button id="mg-import-pdf" class="btn-ghost btn-block" style="height:44px;margin-top:8px">选择 PDF 对账单导入</button>
+          <p style="color:var(--muted);font-size:11.5px;line-height:1.7;margin-top:8px">
+            从本软件导出的对账单 PDF 里还原账单：先校验数字签名，通过后按内容去重合并，编号重新分配、账户余额同步重算。
+          </p>
         </div>
 
         <div class="card">
@@ -103,6 +109,49 @@
       };
       reader.readAsText(f);
       fileInput.value = '';
+    });
+
+    // —— PDF 对账单导入：拆附录 → 验签 → 去重合并 ——
+    const pdfInput = el.querySelector('#mg-pdf-file');
+    const isPlusEnv = !!(window.plus && window.plus.runtime) || /Html5Plus|StreamApp/i.test(navigator.userAgent);
+    let pdfPicked = false;
+
+    el.querySelector('#mg-import-pdf').addEventListener('click', () => {
+      if (!global.pdfjsLib) { global.UI.toast('缺少 lib/pdf.min.js，无法解析 PDF', 'err'); return; }
+      pdfPicked = false;
+      pdfInput.click();
+      // 安卓上「文件和文档」被关闭时选择器静默不弹，补一次引导
+      if (isPlusEnv) {
+        setTimeout(() => {
+          if (pdfPicked) return;
+          if (global.Stats && global.Stats.guideFilePermission) global.Stats.guideFilePermission();
+          else global.UI.toast('没能打开文件选择器，请检查存储权限', 'err');
+        }, 9000);
+      }
+    });
+
+    pdfInput.addEventListener('change', async (e) => {
+      pdfPicked = true;
+      const f = e.target.files && e.target.files[0];
+      pdfInput.value = '';
+      if (!f) return;
+      global.UI.toast('正在解析 ' + f.name + ' …');
+      let res;
+      try {
+        res = await global.Stats.verifyPdf(f);
+      } catch (err) {
+        global.UI.modal({
+          title: '导入 PDF 对账单',
+          body: '<div style="color:var(--red);font-size:13px">解析失败：' + global.UI.esc(String(err && err.message ? err.message : err)) + '</div>',
+          buttons: false
+        });
+        return;
+      }
+      if (!res.bills || !res.bills.length) {
+        global.UI.toast(res.note || '没有从附录里读到账单', 'err');
+        return;
+      }
+      openPdfImportDialog(f.name, res);
     });
 
     el.querySelector('#mg-chpwd').addEventListener('click', () => {
@@ -182,6 +231,71 @@
           setTimeout(() => { global.location.reload(); }, 800);
         } catch (err) {
           global.UI.toast('导入失败：' + err.message, 'err');
+        }
+      }
+    });
+  }
+
+  // PDF 对账单导入确认：验签不通过直接拒收，通过才允许合并
+  function openPdfImportDialog(fileName, res) {
+    const esc = global.UI.esc;
+    const bills = global.Stats.rowsToBills(res.bills);
+    const d = global.DB.get();
+    const midSet = {}, qidSet = {}, accSet = {};
+    d.mingmu.forEach((x) => { midSet[x.mid] = 1; });
+    d.gongju.forEach((x) => { qidSet[x.qid] = 1; });
+    d.accounts.forEach((x) => { accSet[x.accid] = 1; });
+    // 附录里名目/工具/账户只存编号，跨账本导入时编号可能对不上，先数出来提醒
+    const lost = bills.filter((b) => !midSet[b.wname] || (b.wtool && !qidSet[b.wtool]) || (b.wacct && !accSet[b.wacct])).length;
+
+    const head = '文件 <b>' + esc(fileName) + '</b><br>'
+      + '附录内账单 <b>' + bills.length + '</b> 笔 · PDF 共 ' + res.pageCount + ' 页（正文 ' + res.bodyPages + ' · 附录 ' + res.apxPages + '）';
+
+    // 硬闸一：数字签名必须是明确验证通过（严格等于 true），其余一切情况一律拒收
+    if (res.verify !== true) {
+      global.UI.modal({
+        title: '不能导入',
+        body: '<div style="font-size:13.5px;line-height:1.9">' + head + '<br><br>'
+          + '<span style="color:var(--red)">数字签名验证未通过，无法确认这份对账单出自本软件、也无法确认附录数据没被改动，已中止导入。</span>'
+          + (res.note ? '<br><span style="font-size:12.5px;color:var(--muted)">' + esc(res.note) + '</span>' : '')
+          + '</div>',
+        buttons: false
+      });
+      return;
+    }
+
+    // 硬闸二：签名有效但首页数字与附录对不上，同样视为异常文件
+    const bad = res.checks.filter(function (c) { return !c.ok; });
+    if (bad.length) {
+      global.UI.modal({
+        title: '不能导入',
+        body: '<div style="font-size:13.5px;line-height:1.9">' + head + '<br><br>'
+          + '<span style="color:var(--red)">首页数字与附录数据不一致，这份文件可能被改过，已中止导入。</span>'
+          + '<br><span style="font-size:12.5px;color:var(--muted)">不一致项：' + esc(bad.map(function (c) { return c.name; }).join('、')) + '</span>'
+          + '</div>',
+        buttons: false
+      });
+      return;
+    }
+
+    const body = '<div style="font-size:13.5px;line-height:1.9">' + head + '<br><br>'
+      + '签名校验 <b style="color:#16a34a">通过</b>，首页数字与附录一致。<br>'
+      + '当前账本已有 <b>' + d.walletdiary.length + '</b> 笔。导入按「时间+类型+名目+工具+金额+商户」去重，重复的跳过，编号重新分配，账户余额同步重算。'
+      + (lost ? '<br><br><span style="color:#b45309">其中 ' + lost + ' 笔的名目/工具/账户编号在本账本里找不到，导入后这些字段需要手工修正。</span>' : '')
+      + '</div>';
+
+    global.UI.modal({
+      title: '导入 PDF 对账单',
+      body: body,
+      okText: '开始导入',
+      onOk: function () {
+        try {
+          const r = global.DB.importBills(bills);
+          global.UI.toast('导入完成：新增 ' + r.added + ' 笔，去重跳过 ' + r.skipped + ' 笔', 'ok');
+          render();
+        } catch (err) {
+          global.UI.toast('导入失败：' + (err && err.message ? err.message : err), 'err');
+          return false; // 出错时弹窗不关，方便重试
         }
       }
     });
