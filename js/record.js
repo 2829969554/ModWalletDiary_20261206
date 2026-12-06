@@ -4,11 +4,23 @@
 
   let editingWid = null; // 正在编辑的账单编号，null 表示是新增
 
+  // 最近账单：每次 50 条，滑到底自动续上
+  const PAGE = 50;
+  let shown = PAGE;
+  let moreEl = null;
+  let moreHandler = null;
+  let loading = false;
+
   const COMBO_ARROW = `<button class="combo-arrow" tabindex="-1">${global.SvgIcons.get('chevron-down')}</button>`;
 
   function render() {
     const el = document.getElementById('page-record');
     const d = global.DB.get();
+
+    // 重新进页面时回到第一批，避免列表一次塞几千行
+    shown = PAGE;
+    if (moreEl && moreHandler) { moreEl.removeEventListener('scroll', moreHandler); moreHandler = null; }
+    loading = false;
 
     el.innerHTML = `
       <div class="card">
@@ -18,6 +30,12 @@
           <div class="radio-row">
             <div class="radio-chip income" data-v="1"><span class="dot"></span>收入</div>
             <div class="radio-chip expense on" data-v="2"><span class="dot"></span>支出</div>
+          </div>
+        </div>
+        <div class="field field-row"><label>不计入收支统计</label>
+          <div class="radio-row">
+            <div class="radio-chip yn yes" data-v="1"><span class="dot"></span>是</div>
+            <div class="radio-chip yn no on" data-v="0"><span class="dot"></span>否</div>
           </div>
         </div>
         <div class="field field-row"><label>金额（元）</label><input type="number" id="rf-amount" placeholder="0.00" inputmode="decimal" step="0.01" min="0"></div>
@@ -41,8 +59,9 @@
         </div>
       </div>
       <div class="card">
-        <div class="card-title"><span class="bar"></span>最近账单</div>
+        <div class="card-title"><span class="bar"></span>最近账单 <small id="rf-count" style="font-weight:400;color:var(--muted)"></small></div>
         <div class="table-wrap"><table class="tbl" id="rf-table"></table></div>
+        <div class="rf-more" id="rf-more"></div>
       </div>`;
 
     // 表单的值收在一个对象里，省得到处传参
@@ -53,11 +72,13 @@
       pay: el.querySelector('#rf-payname'),
       time: el.querySelector('#rf-time'),
       type: 2, // 记账类型：1 收入 2 支出
-      path: 1  // 交易路径：1 线上 2 线下
+      path: 1, // 交易路径：1 线上 2 线下
+      nostat: 0 // 不计入收支统计：0 否（默认） 1 是
     };
 
     bindRadioChips(el, '.radio-chip.income,.radio-chip.expense', (v) => { inp.type = v; });
     bindRadioChips(el, '.radio-chip.path', (v) => { inp.path = v; });
+    bindRadioChips(el, '.radio-chip.yn', (v) => { inp.nostat = v; });
 
     // 三个可编辑下拉，选项随时取最新的数据
     global.UI.combo(inp.name, () => d.mingmu
@@ -105,8 +126,10 @@
       el.querySelector('#rf-save').textContent = '保存账单';
       inp.type = 2;
       inp.path = 1;
+      inp.nostat = 0;
       setChips(el, '.radio-chip.income,.radio-chip.expense', inp.type);
       setChips(el, '.radio-chip.path', inp.path);
+      setChips(el, '.radio-chip.yn', inp.nostat);
     }
 
     // 把一条账单填进表单，转成编辑状态
@@ -126,8 +149,10 @@
       inp.acct.value = inp.acct.querySelector(`option[value="${accVal}"]`) ? accVal : '';
       inp.type = b.wtype;
       inp.path = b.wqtype || 2;
+      inp.nostat = b.wnostat ? 1 : 0;
       setChips(el, '.radio-chip.income,.radio-chip.expense', inp.type);
       setChips(el, '.radio-chip.path', inp.path);
+      setChips(el, '.radio-chip.yn', inp.nostat);
       el.querySelector('#rf-title').textContent = '编辑账单 #' + wid;
       el.querySelector('#rf-cancel').style.display = 'block';
       el.querySelector('#rf-save').textContent = '更新账单';
@@ -183,6 +208,7 @@
       wyear: t.getFullYear(), wmon: t.getMonth() + 1, wday: t.getDate(),
       Wmoney: amount.toFixed(2), wamount: amount,
       wtype: inp.type, wname: mid, wtool: qid, wacct: acctId, wqtype: inp.path,
+      wnostat: inp.nostat ? 1 : 0,
       wpayname: payname,
       wnote: el.querySelector('#rf-note').value.trim()
     };
@@ -224,15 +250,76 @@
     const tbl = document.getElementById('rf-table');
     if (!tbl) return;
 
-    const list = d.walletdiary.slice()
-      .sort((a, b) => (b.wtime || '').localeCompare(a.wtime || ''))
-      .slice(0, 30);
+    const all = d.walletdiary.slice()
+      .sort((a, b) => (b.wtime || '').localeCompare(a.wtime || ''));
+    const list = all.slice(0, shown);
 
     tbl.innerHTML = `
       <thead><tr><th>序号</th><th>日期</th><th>类型</th><th>款项名目</th><th>支付工具</th><th>交易账户</th><th>路径</th><th>商户</th><th style="text-align:right">金额</th><th>操作</th></tr></thead>
       <tbody>${list.length ? list.map(billRowHtml).join('') : '<tr><td colspan="10" class="empty-tip">暂无账单</td></tr>'}</tbody>`;
 
     tbl.querySelectorAll('.row-logo').forEach((el) => global.Icons.fillLogo(el, el.dataset.tool));
+
+    const cnt = document.getElementById('rf-count');
+    if (cnt) cnt.textContent = `共 ${all.length} 笔`;
+
+    updateMore(all.length);
+    watchMore(all.length);
+  }
+
+  // 底部提示：还有多少没加载
+  function updateMore(total) {
+    const box = document.getElementById('rf-more');
+    if (!box) return;
+    if (!total) { box.textContent = ''; return; }
+    box.textContent = shown >= total
+      ? `已经到底了 · 共 ${total} 笔`
+      : `继续下滑加载更多（已显示 ${shown} / ${total}）`;
+  }
+
+  // 触底自动加载下一批，每次 50 条
+  function watchMore(total) {
+    const box = document.getElementById('rf-more');
+    if (!box) return;
+    if (moreEl && moreHandler) { moreEl.removeEventListener('scroll', moreHandler); moreHandler = null; }
+    moreEl = box;
+    if (shown >= total) return;
+
+    const scroller = findScroller(box);
+    moreHandler = () => {
+      if (loading) return;
+      const nearBottom = scroller === global
+        ? (global.innerHeight + global.scrollY >= (document.documentElement ? document.documentElement.scrollHeight : 0) - 320)
+        : (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 320);
+      if (!nearBottom) return;
+      loading = true;
+      shown += PAGE;
+      renderTable();
+      loading = false;
+    };
+    scroller.addEventListener('scroll', moreHandler, { passive: true });
+
+    // 内容还没撑满一屏时直接补下一批
+    if (!loading) {
+      const rect = box.getBoundingClientRect();
+      if (rect.top <= (global.innerHeight || 800)) {
+        loading = true;
+        shown += PAGE;
+        renderTable();
+        loading = false;
+      }
+    }
+  }
+
+  // 找最近的一个可滚动祖先，找不到就当整页滚动
+  function findScroller(el) {
+    let p = el.parentElement;
+    while (p && p !== document.body) {
+      const s = global.getComputedStyle(p);
+      if ((s.overflowY === 'auto' || s.overflowY === 'scroll') && p.scrollHeight > p.clientHeight + 20) return p;
+      p = p.parentElement;
+    }
+    return global;
   }
 
   // 表格里的一行
@@ -243,7 +330,7 @@
       <tr>
         <td class="num c-muted">${b.wid}</td>
         <td class="num">${global.UI.esc(b.wtime || '')}</td>
-        <td>${isIn ? '<span class="c-green">收入</span>' : '<span class="c-red">支出</span>'}</td>
+        <td>${isIn ? '<span class="c-green">收入</span>' : '<span class="c-red">支出</span>'}${b.wnostat ? '<span class="tag-nostat">不计</span>' : ''}</td>
         <td>${global.UI.esc(global.DB.mingmuName(b.wname))}</td>
         <td><span class="cell-flex"><span class="row-logo" data-tool="${global.UI.esc(tool)}"></span>${global.UI.esc(tool)}</span></td>
         <td>${global.UI.esc(global.DB.accountName(b.wacct) || '-')}</td>

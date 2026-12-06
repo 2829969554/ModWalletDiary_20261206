@@ -36,7 +36,9 @@
       // —— 账单 ——
       // { wid, wtime:'YYYY-MM-DD HH:mm', wyear, wmon, wday,
       //   Wmoney:'0.00'(两位小数文本), wamount:数字(计算用),
-      //   wtype:1|2, wname, wtool, wacct(账户编号,0=未选), wqtype:1|2, wpayname, wnote }
+      //   wtype:1|2, wname, wtool, wacct(账户编号,0=未选), wqtype:1|2, wpayname, wnote,
+      //   wnostat:1|0(1=不计入收支统计，默认 0),
+      //   wnoacct:1|0(1=不联动账户余额，转账自动生成的那笔用，默认 0) }
       walletdiary: [],
       // —— 款项名目（mid 只增不减）——
       mingmu: [
@@ -86,8 +88,10 @@
   }
 
   // 老版本的数据缺字段，补齐后再用；已有的值一律不动
+  // 返回 true 表示补过字段，调用方可以顺手存一次盘
   function migrate(d) {
     const def = defaultData();
+    let touched = false;
     ['walletdiary', 'mingmu', 'gongju', 'shanghu', 'meta'].forEach((k) => {
       if (d[k] === undefined) d[k] = def[k];
     });
@@ -112,18 +116,21 @@
     st.birthdays.forEach((b) => { if (!b.cal) b.cal = 'solar'; });
 
     d.walletdiary.forEach((b) => {
-      if (b.wamount === undefined) b.wamount = Number(b.Wmoney) || 0;
-      if (b.Wmoney === undefined) b.Wmoney = (Number(b.wamount) || 0).toFixed(2);
-      if (b.wacct === undefined) b.wacct = 0;
+      if (b.wamount === undefined) { b.wamount = Number(b.Wmoney) || 0; touched = true; }
+      if (b.Wmoney === undefined) { b.Wmoney = (Number(b.wamount) || 0).toFixed(2); touched = true; }
+      if (b.wacct === undefined) { b.wacct = 0; touched = true; }
+      // 老账单没有「不计入收支统计」，一律按「否」（0）补上，导入照常进行
+      if (b.wnostat === undefined) { b.wnostat = 0; touched = true; }
     });
     d.gongju.forEach((q) => {
-      if (q.qlast4 === undefined) q.qlast4 = '';
-      if (q.qday === undefined) q.qday = 0;
+      if (q.qlast4 === undefined) { q.qlast4 = ''; touched = true; }
+      if (q.qday === undefined) { q.qday = 0; touched = true; }
     });
     d.accounts.forEach((a) => {
-      if (a.acclimit === undefined) a.acclimit = 0; // 信用额度
-      if (a.accday === undefined) a.accday = 0;     // 账单日
+      if (a.acclimit === undefined) { a.acclimit = 0; touched = true; } // 信用额度
+      if (a.accday === undefined) { a.accday = 0; touched = true; }     // 账单日
     });
+    return touched;
   }
 
   // 显示模式同步到页面，并镜像一份到 localStorage（解锁前的页面也要用）
@@ -146,10 +153,14 @@
     const cipher = global.localStorage.getItem(KEY);
     if (!cipher) throw new Error('no-data');
     const d = decrypt(cipher, password); // 密码不对会抛异常或解出空
-    migrate(d);
+    const patched = migrate(d);
     DB = d;
     PASSWORD = password;
     syncTheme();
+    // 老账本补过字段（比如老账单缺 wnostat）就立刻写回，下次导出的备份也带齐字段
+    if (patched) {
+      try { save(); } catch (e) { /* 写不进去不影响解锁，下次有改动再存 */ }
+    }
   }
 
   function save() {
@@ -223,8 +234,9 @@
   // —— 账单 ——
 
   // 一笔账单对账户可用资金的影响：收入为正，支出为负；sign=1 计入，-1 冲销
+  // wnoacct=1 的账单（转账自动生成的那笔）不参与，余额在转账时已经改过了
   function accountEffect(b, sign) {
-    if (!b.wacct) return;
+    if (!b.wacct || b.wnoacct) return;
     const a = DB.accounts.find((x) => x.accid === b.wacct);
     if (!a) return;
     const amt = Number(b.wamount) || 0;
@@ -411,8 +423,55 @@
     }
     from.accmny = Math.round((avail - amount) * 100) / 100;
     to.accmny = Math.round(((Number(to.accmny) || 0) + amount) * 100) / 100;
+    const bill = addTransferBill(from, to, amount);
     save();
-    return { from: from.accname, to: to.accname, amount: amount };
+    return { from: from.accname, to: to.accname, amount: amount, wid: bill.wid };
+  }
+
+  // 账户在文字里的称呼：名称 + 类型 + 卡号后四位，如「中国银行借记卡8888」「微信零钱」
+  // 类型已经写在名称里的不重复拼，没有卡号的只到类型为止
+  function acctLabel(a) {
+    if (!a) return '';
+    const t = a.acctype || '';
+    let name = a.accname || '';
+    if (t && name.indexOf(t) === -1) name += t;
+    const cardLike = (t === '借记卡' || t === '信用卡' || t === '银行卡' || t === '数字人民币');
+    const last4 = cardLike ? String(a.accuid || '').replace(/\D/g, '').slice(-4) : '';
+    return name + last4;
+  }
+
+  // 转账顺手记一笔：名目「转账」、备注「内部账户划转-转出账户--转入账户」、不计入收支统计
+  // wnoacct=1：这笔账只是个凭据，账户余额已经由 transfer 改过，不能再算第二次
+  function addTransferBill(from, to, amount) {
+    // 名目/工具都用「有就复用、被隐藏就放出来」，避免同名重复建
+    let mm = DB.mingmu.find((m) => m.mname === '转账');
+    if (!mm) {
+      mm = { mid: nextMid(), mname: '转账', mhide: 0 };
+      DB.mingmu.push(mm);
+    } else if (mm.mhide) {
+      mm.mhide = 0;
+    }
+    let qq = DB.gongju.find((q) => q.qname === '内部转账');
+    if (!qq) {
+      qq = { qid: nextQid(), qname: '内部转账', qtype: '内部划转', qhide: 0, qlast4: '', qday: 0 };
+      DB.gongju.push(qq);
+    } else if (qq.qhide) {
+      qq.qhide = 0;
+    }
+
+    const t = new Date();
+    const bill = {
+      wid: nextWid(),
+      wtime: now(),
+      wyear: t.getFullYear(), wmon: t.getMonth() + 1, wday: t.getDate(),
+      Wmoney: amount.toFixed(2), wamount: amount,
+      wtype: 2, wname: mm.mid, wtool: qq.qid, wacct: from.accid, wqtype: 1,
+      wpayname: '', wnote: '内部账户划转-' + acctLabel(from) + '--' + acctLabel(to),
+      wnostat: 1, // 不计入收支统计
+      wnoacct: 1  // 不联动账户余额
+    };
+    DB.walletdiary.push(bill);
+    return bill;
   }
 
   function addShanghu(name) {
@@ -486,7 +545,9 @@
         wtime: b.wtime, wyear: b.wyear, wmon: b.wmon, wday: b.wday,
         Wmoney: (Number(b.wamount) || 0).toFixed(2), wamount: Number(b.wamount) || 0,
         wtype: b.wtype, wname: nm, wtool: qt, wacct: ac, wqtype: b.wqtype,
-        wpayname: b.wpayname || '', wnote: b.wnote || ''
+        wpayname: b.wpayname || '', wnote: b.wnote || '',
+        wnostat: b.wnostat ? 1 : 0,
+        wnoacct: b.wnoacct ? 1 : 0
       };
       DB.walletdiary.push(bill);
       accountEffect(bill, 1);

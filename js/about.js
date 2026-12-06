@@ -8,6 +8,8 @@
       const el = document.getElementById('page-about');
       const content = global.AboutContent;
       el.innerHTML = content.hero() + content.privacy() + content.terms();
+      // 项目地址等外链交给系统默认浏览器，应用内不跳转
+      if (content.bindExternal) content.bindExternal(el);
     }
   };
 })(window);

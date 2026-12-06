@@ -148,7 +148,7 @@
         ? `<td class="acct-credit-cell"><span class="cs-left">信用额度 ¥${global.UI.fmtMoney(cv.limit)}${cv.shared ? '（共享）' : ''}</span><span class="cs-right">${netText(cv.net) || '负债 ¥0.00'}${a.accday ? ' · 账单日 ' + a.accday + ' 号' : ''}</span></td>`
         : '';
 
-      return `<tr${isHidden ? ' class="hidden-row"' : ''}>
+      return `<tr${isHidden ? ' class="hidden-row"' : ''} data-acc="${a.accid}">
         <td class="num c-muted">${a.accid}</td>
         <td>${global.UI.esc(a.accname)}</td>
         <td>${global.UI.esc(a.acctype || '余额')}<span class="typ-last">${a.accuid ? ' (尾号 ' + global.UI.esc(uidLast4) + ')' : ''}</span></td>
@@ -308,6 +308,7 @@
       <div class="field"><label>转入账户</label><select id="md-tr-to">${list.map((a) => optionHtml(a, false)).join('')}</select></div>
       <div class="field"><label>转账金额（元）</label><input type="number" id="md-tr-amt" step="0.01" inputmode="decimal" placeholder="0.00"></div>
       <div id="md-tr-preview" class="tr-preview"></div>
+      <p style="color:var(--muted);font-size:11.5px;line-height:1.7;margin:2px 0 0">转账完成后会自动记一笔：款项名目「转账」、支付工具「内部转账」、备注「内部账户划转-转出账户--转入账户」（如「内部账户划转-中国银行借记卡8888--农业银行信用卡6666」），不计入收支统计，账户余额不会重复增减。</p>
     `;
     if (list.length > 1) body.querySelector('#md-tr-to').value = String(list[1].accid);
 
@@ -372,7 +373,7 @@
         }
         try {
           const r = global.DB.transfer(from, to, amt);
-          global.UI.toast('已转账 ¥' + global.UI.fmtMoney(r.amount) + '：' + r.from + ' → ' + r.to, 'ok');
+          global.UI.toast('已转账 ¥' + global.UI.fmtMoney(r.amount) + '：' + r.from + ' → ' + r.to + '，已同步记账 #' + r.wid, 'ok');
           render();
         } catch (err) {
           global.UI.toast('转账失败：' + err.message, 'err');
@@ -380,6 +381,72 @@
         }
       }
     });
+  }
+
+  // 账户流水弹窗：样式对齐「款项名目」的记录弹窗
+  function openAccountRecords(a, bills) {
+    const list = (bills || [])
+      .filter((b) => b.wacct === a.accid)
+      .sort((x, y) => String(y.wtime || '').localeCompare(String(x.wtime || '')));
+
+    let sumOut = 0;
+    let sumIn = 0;
+    list.forEach((b) => {
+      const amt = Number(b.wamount) || 0;
+      if (b.wtype === 1) sumIn += amt;
+      else sumOut += amt;
+    });
+
+    const tl = typeLabel(a);
+    const label = a.accname + (tl ? ' ' + tl : '') + (a.accuid ? '（' + a.accuid + '）' : '');
+    const credit = global.DB.isCreditAcct(a.acctype);
+    const bal = Number(a.accmny) || 0;
+    const balTxt = credit
+      ? `当前可用 ¥${global.UI.fmtMoney(bal)} · 负债 ¥${global.UI.fmtMoney((Number(a.acclimit) || 0) - bal)}` +
+        (a.accday ? ` · 账单日 ${a.accday} 号` : '')
+      : `当前可用资金 ¥${global.UI.fmtMoney(bal)}`;
+
+    let rows = '';
+    if (!list.length) {
+      rows = '<div class="nm-rec" style="justify-content:center;color:var(--muted);font-size:12px">该账户暂无记账记录</div>';
+    } else {
+      list.forEach((b) => {
+        const out = b.wtype !== 1;
+        const sub = [
+          global.DB.mingmuName(b.wname),
+          global.DB.gongjuName(b.wtool),
+          b.wpayname,
+          b.wnote
+        ].filter((s) => s && String(s).trim()).join(' · ');
+        rows += `
+          <div class="nm-rec">
+            <div class="nm-rec-l">
+              <b>${global.UI.esc(b.wtime)}</b>
+              <span class="nm-rec-t ${out ? 'out' : 'in'}">${out ? '支出' : '收入'}</span>
+              ${b.wnostat ? '<span class="tag-nostat">不计</span>' : ''}
+            </div>
+            <div class="nm-rec-r ${out ? 'out' : 'in'}">${out ? '-' : '+'}${global.UI.fmtMoney(Number(b.wamount) || 0)}</div>
+            <div class="nm-rec-sub">${global.UI.esc(sub || '—')}</div>
+          </div>`;
+      });
+    }
+
+    const body = `
+      <div class="nm-sum">
+        <span>共 <b>${list.length}</b> 笔</span>
+        <span>支出 <b class="c-red">¥${global.UI.fmtMoney(sumOut)}</b></span>
+        <span>收入 <b class="c-green">¥${global.UI.fmtMoney(sumIn)}</b></span>
+      </div>
+      <div style="font-size:11.5px;color:var(--muted);margin:-2px 0 10px">${global.UI.esc(label)} · ${balTxt}</div>
+      <div class="nm-rec-list">${rows}</div>
+      <button class="btn-ghost nm-close">关闭</button>
+    `;
+
+    global.UI.modal({ title: '「' + a.accname + '」的交易明细', body: body, buttons: false, maskClose: true });
+    const m = document.getElementById('modal');
+    if (m) m.classList.add('modal-list');
+    const closeBtn = document.querySelector('#modal .nm-close');
+    if (closeBtn) closeBtn.addEventListener('click', () => global.UI.closeModal());
   }
 
   function render() {
@@ -472,6 +539,15 @@
         if (!a) return;
         const fn = actions[btn.dataset.act];
         if (fn) fn(a);
+      });
+    });
+
+    // 整行点击 → 该账户的交易明细（点操作按钮时不触发）
+    el.querySelectorAll('tr[data-acc]').forEach((tr) => {
+      tr.addEventListener('click', (ev) => {
+        if (ev.target.closest('button')) return;
+        const a = d.accounts.find((x) => x.accid === +tr.dataset.acc);
+        if (a) openAccountRecords(a, d.walletdiary);
       });
     });
   }

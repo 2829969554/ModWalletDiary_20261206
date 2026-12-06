@@ -383,6 +383,7 @@
     const r = { in: 0, out: 0 };
     list.forEach((b) => {
       if (dayOf(b) !== day) return;
+      if (b.wnostat) return; // 不计入收支统计的不进当天小计
       if (b.wtype === 1) r.in += Number(b.wamount) || 0;
       else r.out += Number(b.wamount) || 0;
     });
@@ -405,7 +406,7 @@
     div.innerHTML = `
       <div class="tl-logo" data-tool="${global.UI.esc(tool)}"></div>
       <div class="tl-main">
-        <div class="tl-name">${global.UI.esc(name)}<span class="tag">${isIn ? '收入' : '支出'}</span><span class="tag">${b.wqtype === 1 ? '线上' : '线下'}</span></div>
+        <div class="tl-name">${global.UI.esc(name)}<span class="tag">${isIn ? '收入' : '支出'}</span><span class="tag">${b.wqtype === 1 ? '线上' : '线下'}</span>${b.wnostat ? '<span class="tag-nostat">不计</span>' : ''}</div>
         <div class="tl-meta"><span>${global.UI.esc(toolAcctLabel(b))}</span>${b.wpayname ? `<span>${global.UI.esc(b.wpayname)}</span>` : ''}<span>${global.UI.esc((b.wtime || '').slice(11, 16))}</span></div>
       </div>
       <div class="tl-amt ${isIn ? 'in' : 'out'}">${isIn ? '+' : '-'}${global.UI.fmtMoney(b.wamount)}</div>`;
@@ -451,6 +452,7 @@
     body.innerHTML = `
       <div class="field field-row"><label>记账时间</label><input type="datetime-local" id="db-time" value="${nowVal}"></div>
       <div class="field field-row"><label>记账类型</label><div class="radio-row"><div class="radio-chip income" data-v="1"><span class="dot"></span>收入</div><div class="radio-chip expense on" data-v="2"><span class="dot"></span>支出</div></div></div>
+      <div class="field field-row"><label>不计入收支统计</label><div class="radio-row"><div class="radio-chip yn yes" data-v="1"><span class="dot"></span>是</div><div class="radio-chip yn no on" data-v="0"><span class="dot"></span>否</div></div></div>
       <div class="field field-row"><label>金额（元）</label><input type="number" id="db-amount" placeholder="0.00" step="0.01" min="0" inputmode="decimal"></div>
       <div class="field"><label>款项名目</label><div class="combo"><input type="text" id="db-name" placeholder="选择或双击输入款项名目">${arrow}</div></div>
       <div class="field"><label>支付工具</label><div class="combo"><input type="text" id="db-tool" placeholder="选择或双击输入支付工具">${arrow}</div></div>
@@ -461,8 +463,10 @@
 
     let typeVal = 2;
     let pathVal = 1;
+    let noStatVal = 0; // 不计入收支统计，默认「否」
     bindRadioChips(body, '.radio-chip.income,.radio-chip.expense', (v) => { typeVal = v; });
     bindRadioChips(body, '.radio-chip.path', (v) => { pathVal = v; });
+    bindRadioChips(body, '.radio-chip.yn', (v) => { noStatVal = v; });
 
     const nameI = body.querySelector('#db-name');
     const toolI = body.querySelector('#db-tool');
@@ -476,11 +480,11 @@
       title: '记一笔',
       body,
       okText: '保存账单',
-      onOk: () => saveQuickBill(body, nameI, toolI, payI, typeVal, pathVal)
+      onOk: () => saveQuickBill(body, nameI, toolI, payI, typeVal, pathVal, noStatVal)
     });
   }
 
-  function saveQuickBill(body, nameI, toolI, payI, typeVal, pathVal) {
+  function saveQuickBill(body, nameI, toolI, payI, typeVal, pathVal, noStatVal) {
     let amount = parseFloat(body.querySelector('#db-amount').value);
     if (!(amount > 0)) { global.UI.toast('请输入正确金额', 'err'); return false; }
     amount = Math.round(amount * 100) / 100;
@@ -513,6 +517,7 @@
       wyear: t.getFullYear(), wmon: t.getMonth() + 1, wday: t.getDate(),
       Wmoney: amount.toFixed(2), wamount: amount,
       wtype: typeVal, wname: mid, wtool: qid, wacct: acctId, wqtype: pathVal,
+      wnostat: noStatVal ? 1 : 0,
       wpayname: payname, wnote: body.querySelector('#db-note').value.trim()
     });
     global.UI.toast('记账成功 ✓', 'ok');

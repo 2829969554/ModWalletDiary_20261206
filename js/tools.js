@@ -3,7 +3,7 @@
   'use strict';
 
   // 工具类型排第一位（下拉与展示都以此为序）
-  const TYPES = ['微信支付', '支付宝', '抖音支付', '云闪付', '翼支付', '支付平台', '借记卡', '银行卡', '信用卡', '花呗', '借呗', '现金', '自定义'];
+  const TYPES = ['微信支付', '支付宝', '抖音支付', '云闪付', '翼支付', '支付平台', '借记卡', '银行卡', '信用卡', '花呗', '借呗', '现金', '内部划转', '自定义'];
 
   // 隐藏的工具不算重名，重新显示出来时还能撞上名字
   function toolTaken(name, list) {
@@ -19,7 +19,7 @@
         ? `<button class="op-btn" title="恢复显示" data-act="restore" data-id="${q.qid}">${global.SvgIcons.get('eye')}</button>`
         : `<button class="op-btn del" title="隐藏" data-act="hide" data-id="${q.qid}">${global.SvgIcons.get('eye-off')}</button>`;
 
-      return `<tr${isHidden ? ' class="hidden-row"' : ''}>
+      return `<tr${isHidden ? ' class="hidden-row"' : ''} data-qid="${q.qid}">
         <td class="num c-muted">${q.qid}</td>
         <td>${global.UI.esc(q.qtype || '其他')}</td>
         <td><span class="cell-flex"><span class="row-logo" data-tool="${global.UI.esc(q.qname)}"></span>${global.UI.esc(q.qname)}${q.qday ? `<small style="color:var(--muted)"> · 账单日 ${q.qday} 号</small>` : ''}</span></td>
@@ -77,6 +77,78 @@
         render();
       }
     });
+  }
+
+  // 账户显示用：名称 + 类型；借记卡/信用卡这类卡片账户再带上卡号后四位，方便区分
+  function acctShort(accid) {
+    if (!accid) return '';
+    const a = global.DB.get().accounts.find((x) => x.accid === accid);
+    if (!a) return '账户#' + accid;
+    let label = a.accname + (a.acctype ? '·' + a.acctype : '');
+    const isCard = /卡/.test(String(a.acctype || '')) || /卡/.test(String(a.accname || ''));
+    const uid = String(a.accuid || '').replace(/\s+/g, '');
+    if (isCard && uid.length >= 4) label += '(' + uid.slice(-4) + ')';
+    return label;
+  }
+
+  // 工具流水弹窗：样式对齐「款项名目」的记录弹窗
+  function openToolRecords(q, bills) {
+    const list = (bills || [])
+      .filter((b) => b.wtool === q.qid)
+      .sort((x, y) => String(y.wtime || '').localeCompare(String(x.wtime || '')));
+
+    let sumOut = 0;
+    let sumIn = 0;
+    list.forEach((b) => {
+      const amt = Number(b.wamount) || 0;
+      if (b.wtype === 1) sumIn += amt;
+      else sumOut += amt;
+    });
+
+    const meta = [(q.qtype || '其他'), (q.qlast4 ? '尾号 ' + q.qlast4 : ''), (q.qday ? '账单日 ' + q.qday + ' 号' : '')]
+      .filter((s) => s && String(s).trim()).join(' · ');
+
+    let rows = '';
+    if (!list.length) {
+      rows = '<div class="nm-rec" style="justify-content:center;color:var(--muted);font-size:12px">该工具暂无记账记录</div>';
+    } else {
+      list.forEach((b) => {
+        const out = b.wtype !== 1;
+        const sub = [
+          global.DB.mingmuName(b.wname),
+          acctShort(b.wacct),
+          b.wpayname,
+          b.wnote
+        ].filter((s) => s && String(s).trim()).join(' · ');
+        rows += `
+          <div class="nm-rec">
+            <div class="nm-rec-l">
+              <b>${global.UI.esc(b.wtime)}</b>
+              <span class="nm-rec-t ${out ? 'out' : 'in'}">${out ? '支出' : '收入'}</span>
+              ${b.wnostat ? '<span class="tag-nostat">不计</span>' : ''}
+            </div>
+            <div class="nm-rec-r ${out ? 'out' : 'in'}">${out ? '-' : '+'}${global.UI.fmtMoney(Number(b.wamount) || 0)}</div>
+            <div class="nm-rec-sub">${global.UI.esc(sub || '—')}</div>
+          </div>`;
+      });
+    }
+
+    const body = `
+      <div class="nm-sum">
+        <span>共 <b>${list.length}</b> 笔</span>
+        <span>支出 <b class="c-red">¥${global.UI.fmtMoney(sumOut)}</b></span>
+        <span>收入 <b class="c-green">¥${global.UI.fmtMoney(sumIn)}</b></span>
+      </div>
+      <div style="font-size:11.5px;color:var(--muted);margin:-2px 0 10px">${global.UI.esc(meta)}</div>
+      <div class="nm-rec-list">${rows}</div>
+      <button class="btn-ghost nm-close">关闭</button>
+    `;
+
+    global.UI.modal({ title: '「' + q.qname + '」的交易明细', body: body, buttons: false, maskClose: true });
+    const m = document.getElementById('modal');
+    if (m) m.classList.add('modal-list');
+    const closeBtn = document.querySelector('#modal .nm-close');
+    if (closeBtn) closeBtn.addEventListener('click', () => global.UI.closeModal());
   }
 
   function render() {
@@ -160,6 +232,15 @@
         if (!q) return;
         const fn = actions[btn.dataset.act];
         if (fn) fn(q);
+      });
+    });
+
+    // 整行点击 → 该工具的记账明细（点操作按钮时不触发）
+    el.querySelectorAll('tr[data-qid]').forEach((tr) => {
+      tr.addEventListener('click', (ev) => {
+        if (ev.target.closest('button')) return;
+        const q = d.gongju.find((x) => x.qid === +tr.dataset.qid);
+        if (q) openToolRecords(q, d.walletdiary);
       });
     });
   }

@@ -1,10 +1,8 @@
 // icons.js —— 支付工具 / 平台 logo 与自定义随机色
-// 品牌图标优先用内置库 brand-icons.js（global.BRAND_DB），内置没有的再走
-// Simple Icons CDN，断网时用 localStorage 里缓存的那份，再不行就随机色加首字
+// 图标全部来自内置库 brand-icons.js（global.BRAND_DB），运行时不发起任何网络请求；
+// 内置库没有的名字用随机色加首字兜底
 (function (global) {
   'use strict';
-
-  const SI_BASE = 'https://cdn.jsdelivr.net/npm/simple-icons@13.21.0/icons/';
 
   // 名称关键词 -> 图标 slug（对应 global.BRAND_DB；slug 为空就是走随机色）
   const PLATFORM_MAP = [
@@ -90,6 +88,7 @@
   // 已经加载过的图标，slug -> {vb, s}
   const loaded = {};
 
+  // 旧版本把图标缓存进 localStorage；新版本只读不写，纯粹为了兼容老用户已有一份缓存
   function cacheRead(slug) {
     try {
       const c = JSON.parse(localStorage.getItem('WDBIcos') || '{}');
@@ -97,15 +96,7 @@
     } catch (e) { return undefined; }
   }
 
-  function cacheWrite(slug, data) {
-    try {
-      const c = JSON.parse(localStorage.getItem('WDBIcos') || '{}');
-      c[slug] = data;
-      localStorage.setItem('WDBIcos', JSON.stringify(c));
-    } catch (e) { /* ignore */ }
-  }
-
-  // 内置库 -> 本地缓存 -> CDN，顺序不能换：离线时前两级才兜得住
+  // 内置库 -> 旧版本留在 localStorage 里的缓存 -> 随机色兜底，全程不联网
   function loadIcon(slug) {
     if (loaded[slug] !== undefined) return Promise.resolve(loaded[slug]);
     const db = global.BRAND_DB || {};
@@ -114,37 +105,12 @@
     if (cached && cached.vb && cached.s && cached.s.indexOf('<') === -1) {
       loaded[slug] = cached; return Promise.resolve(cached);
     }
-    return fetch(SI_BASE + slug + '.svg')
-      .then((r) => { if (!r.ok) throw 0; return r.text(); })
-      .then((txt) => {
-        const data = parseSvg(txt);
-        loaded[slug] = data;
-        if (data) cacheWrite(slug, data);
-        return data;
-      })
-      .catch(() => { loaded[slug] = null; return null; });
+    loaded[slug] = null;
+    return Promise.resolve(null);
   }
 
-  function parseSvg(txt) {
-    const vb = /viewBox="([^"]+)"/.exec(txt);
-    const inner = /<svg[^>]*>([\s\S]*?)<\/svg>/.exec(txt);
-    if (!vb || !inner) return null;
-    const s = inner[1]
-      .replace(/<title[\s\S]*?<\/title>/gi, '')
-      .replace(/\sxmlns[^=]*="[^"]*"/g, '')
-      .replace(/\sclass="[^"]*"/g, '')
-      .replace(/\s+/g, ' ').trim();
-    if (!s || /<script/i.test(s)) return null;
-    return { vb: vb[1], s: s };
-  }
-
-  // 联网时把所有品牌图标先缓存下来，内置库已有的跳过
-  function prefetch() {
-    const db = global.BRAND_DB || {};
-    allSlugs().forEach((slug) => {
-      if (!db[slug] && !cacheRead(slug)) loadIcon(slug);
-    });
-  }
+  // 图标已随包内置，不需要预取；保留这个空实现，避免旧调用方报错
+  function prefetch() {}
 
   function fillLogo(el, name) {
     if (!el) return;

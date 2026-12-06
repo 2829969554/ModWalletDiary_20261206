@@ -37,6 +37,7 @@
   }
 
   page.innerHTML = content.hero() + content.privacy('yinsi') + content.terms('xieyi');
+  if (content.bindExternal) content.bindExternal(page);
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', jumpToHash);
